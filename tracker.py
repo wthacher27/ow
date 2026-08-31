@@ -2,7 +2,8 @@ import asyncio
 import httpx
 from datetime import datetime
 
-from api import fetch_player_summary, fetch_player_stats, extract_ranks, extract_hero_stats
+from api import extract_ranks, extract_hero_stats
+from scraper import fetch_player_summary, fetch_player_stats
 from database import (
     add_player, save_snapshot, save_ranks, save_hero_stats, get_players,
 )
@@ -67,7 +68,7 @@ async def track_all_players(battletags: list[str] | None = None) -> list[dict]:
     console.print(f"[cyan]Tracking {len(battletags)} player(s) concurrently...[/cyan]")
 
     results = []
-    async with httpx.AsyncClient(timeout=60) as client:
+    async with httpx.AsyncClient(timeout=90) as client:
         tasks = [track_player(client, tag) for tag in battletags]
         completed = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -76,9 +77,9 @@ async def track_all_players(battletags: list[str] | None = None) -> list[dict]:
                 console.print(f"  [red]Error tracking {tag}: {result}[/red]")
             elif result:
                 results.append(result)
-                console.print(f"  [green]✓ {result['username']}[/green]")
+                console.print(f"  [green]OK {result['username']}[/green]")
             else:
-                console.print(f"  [yellow]⚠ No data for {tag}[/yellow]")
+                console.print(f"  [yellow]! No data for {tag}[/yellow]")
 
     return results
 
@@ -87,6 +88,6 @@ async def auto_track(interval_minutes: int = 30):
     console.print(f"[bold cyan]Auto-tracking every {interval_minutes} minutes. Press Ctrl+C to stop.[/bold cyan]")
     while True:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        console.print(f"\n[dim]── Snapshot at {now} ──[/dim]")
+        console.print(f"\n[dim]-- Snapshot at {now} --[/dim]")
         await track_all_players()
         await asyncio.sleep(interval_minutes * 60)

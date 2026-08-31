@@ -212,6 +212,15 @@ async def save_game_log(player_id: int, map_name: str, result: str, hero: str | 
         return game_id
 
 
+async def update_game_log(game_id: int, map_name: str, result: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE game_logs SET map = ?, result = ? WHERE id = ?",
+            (map_name, result, game_id),
+        )
+        await db.commit()
+
+
 async def get_map_stats(battletag: str, mode: str | None = None) -> list[dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -231,30 +240,8 @@ async def get_map_stats(battletag: str, mode: str | None = None) -> list[dict]:
                 JOIN players p ON g.player_id = p.id
                 WHERE {where}
                 GROUP BY g.map
-                ORDER BY games DESC""",
+                ORDER BY winrate DESC""",
             params,
-        )
-        rows = await cursor.fetchall()
-        return [dict(r) for r in rows]
-
-
-async def get_teammate_stats(battletag: str) -> list[dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            """SELECT gt.teammate,
-                      COUNT(*) AS games,
-                      SUM(g.result = 'win') AS wins,
-                      SUM(g.result = 'loss') AS losses,
-                      SUM(g.result = 'draw') AS draws,
-                      ROUND(100.0 * SUM(g.result = 'win') / COUNT(*), 1) AS winrate
-               FROM game_teammates gt
-               JOIN game_logs g ON gt.game_id = g.id
-               JOIN players p ON g.player_id = p.id
-               WHERE p.battletag = ?
-               GROUP BY gt.teammate
-               ORDER BY games DESC""",
-            (battletag,),
         )
         rows = await cursor.fetchall()
         return [dict(r) for r in rows]

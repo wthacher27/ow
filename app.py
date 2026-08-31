@@ -11,8 +11,8 @@ from api import search_players
 from watcher import watch_player, watch_all
 from display import (
     show_players, show_ranks, show_overview,
-    show_heroes, show_hero_trend, show_rank_trend,
-    show_map_stats, show_teammate_stats, show_recent_games,
+    show_heroes, show_heroes_season, show_hero_trend, show_rank_trend,
+    show_map_stats, show_recent_games,
 )
 
 console = Console()
@@ -116,9 +116,13 @@ def overview(player_id):
 @click.argument("player_id")
 @click.option("--mode", "-m", default="competitive", type=click.Choice(["competitive", "quickplay"]))
 @click.option("--limit", "-n", default=10, help="Number of heroes to show.")
-def heroes(player_id, mode, limit):
+@click.option("--season", is_flag=True, help="Current-season deltas instead of lifetime totals (competitive only).")
+def heroes(player_id, mode, limit, season):
     """Show top heroes for a player."""
-    run(show_heroes(player_id, mode, limit))
+    if season:
+        run(show_heroes_season(player_id, mode, limit))
+    else:
+        run(show_heroes(player_id, mode, limit))
 
 
 @cli.command()
@@ -178,13 +182,6 @@ def log_game(player_id, map_name, result, hero, mode, teammates, notes):
 def map_stats(player_id, mode):
     """Show W/L breakdown by map."""
     run(show_map_stats(player_id, mode))
-
-
-@cli.command("teammate-stats")
-@click.argument("player_id")
-def teammate_stats(player_id):
-    """Show W/L breakdown by teammate."""
-    run(show_teammate_stats(player_id))
 
 
 @cli.command("games")

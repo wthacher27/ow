@@ -6,7 +6,7 @@ from rich.panel import Panel
 from api import extract_hero_stats
 from database import (
     get_snapshots, get_rank_history, get_hero_history, get_players,
-    get_map_stats, get_teammate_stats, get_recent_games,
+    get_map_stats, get_recent_games,
 )
 
 console = Console()
@@ -191,6 +191,102 @@ async def show_heroes(battletag: str, mode: str = "competitive", limit: int = 10
     console.print(table)
 
 
+# Season 4: Heroes of Busan started 2026-08-11 (esports.gg / dotesports / strafe.com
+# season calendars). Blizzard's public career page only exposes lifetime cumulative
+# competitive totals, not a per-season breakdown, so "current season" stats have to
+# be computed ourselves as (latest snapshot) - (earliest snapshot on/after this date).
+# Update this each new season.
+CURRENT_SEASON_START = "2026-08-11"
+
+# Snapshots taken through the old OverFast-backed tracker (before it was replaced
+# with scraper.py) were frequently missing most of a player's hero stats - e.g. one
+# real account showed 7-19 total competitive games across every hero combined, vs.
+# 944 the moment the scraper took over. Using one of those as a season baseline
+# would produce wildly inflated fake deltas, so baseline selection never reaches
+# further back than this switchover timestamp regardless of when the season started.
+RELIABLE_TRACKING_SINCE = "2026-08-31 06:00:00"
+
+_DELTA_FIELDS = ("time_played_seconds", "games_played", "games_won", "eliminations", "deaths", "damage", "healing")
+
+
+async def show_heroes_season(battletag: str, mode: str = "competitive", limit: int = 10):
+    snapshots = await get_snapshots(battletag, limit=1000)
+    if not snapshots:
+        console.print(f"[yellow]No data for {battletag}[/yellow]")
+        return
+
+    snapshots.sort(key=lambda s: s["timestamp"])
+    latest = snapshots[-1]
+    baseline_cutoff = max(CURRENT_SEASON_START, RELIABLE_TRACKING_SINCE)
+    since = [s for s in snapshots if s["timestamp"] >= baseline_cutoff]
+    baseline = since[0] if since else latest
+
+    key = f"{mode}_json"
+    latest_heroes = {h["hero"]: h for h in extract_hero_stats(json.loads(latest[key]) if latest.get(key) else {})}
+    baseline_heroes = {h["hero"]: h for h in extract_hero_stats(json.loads(baseline[key]) if baseline.get(key) else {})}
+
+    deltas = []
+    for name, cur in latest_heroes.items():
+        base = baseline_heroes.get(name)
+        delta = {f: max(0, cur.get(f, 0) - (base.get(f, 0) if base else 0)) for f in _DELTA_FIELDS}
+        if delta["time_played_seconds"] > 0:
+            deltas.append({"hero": name, **delta})
+
+    if not deltas:
+        console.print(
+            f"[yellow]No new {mode} games for {battletag} since season start "
+            f"({CURRENT_SEASON_START}). Play some games, then Retake Snapshot.[/yellow]"
+        )
+        return
+
+    deltas.sort(key=lambda h: h["time_played_seconds"], reverse=True)
+
+    table = Table(title=f"Top Heroes ({mode.capitalize()}, Current Season) — {battletag}")
+    table.add_column("Hero", style="cyan")
+    table.add_column("Time", justify="right")
+    table.add_column("Games", justify="right")
+    table.add_column("Wins", justify="right", style="green")
+    table.add_column("Elims", justify="right")
+    table.add_column("Deaths", justify="right")
+    table.add_column("K/D", justify="right")
+    table.add_column("Damage", justify="right", style="red")
+    table.add_column("Healing", justify="right", style="green")
+
+    total_elims = total_deaths = 0
+
+    for hero in deltas[:limit]:
+        hours = hero["time_played_seconds"] // 3600
+        minutes = (hero["time_played_seconds"] % 3600) // 60
+        time_str = f"{hours}h {minutes}m" if hours else f"{minutes}m"
+        kd = f"{hero['eliminations'] / hero['deaths']:.2f}" if hero["deaths"] > 0 else "∞"
+
+        total_elims += hero["eliminations"]
+        total_deaths += hero["deaths"]
+
+        table.add_row(
+            hero["hero"].replace("-", " ").title(),
+            time_str,
+            str(hero["games_played"]),
+            str(hero["games_won"]),
+            str(hero["eliminations"]),
+            str(hero["deaths"]),
+            kd,
+            f"{hero['damage']:,}",
+            f"{hero['healing']:,}",
+        )
+
+    if len(deltas) > 1:
+        avg_kd = f"{total_elims / total_deaths:.2f}" if total_deaths > 0 else "∞"
+        table.add_section()
+        table.add_row("[dim]Avg K/D[/dim]", "", "", "", "", "", f"[bold]{avg_kd}[/bold]", "", "")
+
+    console.print(table)
+    note = f"[dim]Since {baseline['timestamp']} (season start: {CURRENT_SEASON_START})"
+    if baseline["timestamp"] > CURRENT_SEASON_START:
+        note += " - earlier snapshots weren't reliable enough to use as a baseline"
+    console.print(note + "[/dim]")
+
+
 async def show_hero_trend(battletag: str, hero: str, mode: str = "competitive"):
     history = await get_hero_history(battletag, hero, mode, limit=20)
     if not history:
@@ -277,35 +373,6 @@ async def show_map_stats(battletag: str, mode: str | None = None):
         color = "green" if wr >= 55 else "red" if wr <= 45 else "yellow"
         table.add_row(
             r["map"],
-            str(r["games"]),
-            str(r["wins"]),
-            str(r["losses"]),
-            str(r["draws"]),
-            f"[{color}]{wr}%[/{color}]",
-        )
-
-    console.print(table)
-
-
-async def show_teammate_stats(battletag: str):
-    rows = await get_teammate_stats(battletag)
-    if not rows:
-        console.print(f"[yellow]No teammate data for {battletag}. Use 'log-game --teammates' to record games.[/yellow]")
-        return
-
-    table = Table(title=f"Teammate W/L — {battletag}")
-    table.add_column("Teammate", style="cyan")
-    table.add_column("Games", justify="right")
-    table.add_column("W", justify="right", style="green")
-    table.add_column("L", justify="right", style="red")
-    table.add_column("D", justify="right", style="dim")
-    table.add_column("Win%", justify="right")
-
-    for r in rows:
-        wr = r["winrate"] or 0
-        color = "green" if wr >= 55 else "red" if wr <= 45 else "yellow"
-        table.add_row(
-            r["teammate"],
             str(r["games"]),
             str(r["wins"]),
             str(r["losses"]),

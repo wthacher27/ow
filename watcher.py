@@ -10,9 +10,9 @@ import asyncio
 import httpx
 from datetime import datetime
 
-from api import fetch_stats_summary, fetch_player_stats, extract_hero_stats
+from api import extract_hero_stats, extract_ranks
 from database import add_player, save_snapshot, save_ranks, save_game_log, get_players
-from api import fetch_player_summary, extract_ranks
+from scraper import fetch_player_summary, fetch_player_stats
 
 from rich.console import Console
 from rich.table import Table
@@ -163,7 +163,7 @@ async def watch_player(
 
     player_id = player_row["id"]
 
-    async with httpx.AsyncClient(timeout=60) as client:
+    async with httpx.AsyncClient(timeout=90) as client:
         # Baseline
         console.print("[dim]Fetching baseline stats...[/dim]")
         prev_comp = await fetch_player_stats(client, battletag, "competitive") or {}
@@ -215,7 +215,7 @@ async def watch_all(interval_seconds: int = 120):
         f"Ctrl+C to stop.[/bold cyan]\n"
     )
 
-    async with httpx.AsyncClient(timeout=60) as client:
+    async with httpx.AsyncClient(timeout=90) as client:
         baselines: dict[str, tuple[dict, dict]] = {}
         for p in players:
             tag = p["battletag"]

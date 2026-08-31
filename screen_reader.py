@@ -12,6 +12,7 @@ Tesseract OCR engine (required):
 """
 
 import asyncio
+import json
 import re
 import sys
 import time
@@ -37,7 +38,25 @@ POLL_INTERVAL  = 3    # seconds between screenshots
 CONFIRM_FRAMES = 2    # consecutive confirmations before acting
 COOLDOWN_SEC   = 45   # ignore screen after logging a match
 MONITOR_INDEX  = 1    # 1 = primary monitor; change if OW is on a different screen
+SCAN_REGION_PATH = Path(__file__).resolve().parent / "data" / "scan_region.json"
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def load_scan_region() -> dict | None:
+    """User-calibrated capture box (left/top/width/height, absolute screen
+    pixels) set via the GUI's 'Set Scan Box' button. Falls back to None so
+    callers can use the default percentage-based regions."""
+    try:
+        with open(SCAN_REGION_PATH) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def save_scan_region(region: dict) -> None:
+    SCAN_REGION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(SCAN_REGION_PATH, "w") as f:
+        json.dump(region, f)
 
 if sys.platform == "win32":
     pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
@@ -137,6 +156,15 @@ def _find_badge_bands(img: Image.Image) -> list[tuple[int, int, str]]:
             band_start = y
     if band_color is not None and h - band_start >= 15:
         bands.append((band_start, h, band_color))
+
+    # The gray "draw" color can false-match background UI gradients below the
+    # list (e.g. the row of buttons under the last match); those spurious
+    # bands are much taller than real row badges, so drop outliers relative
+    # to the typical (median) badge height.
+    if len(bands) >= 3:
+        heights = sorted(y1 - y0 for y0, y1, _ in bands)
+        median = heights[len(heights) // 2]
+        bands = [b for b in bands if (b[1] - b[0]) <= median * 1.8]
     return bands
 
 
@@ -206,6 +234,11 @@ class ScreenReader:
             raw = sct.grab(region)
             return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
+    def _capture_absolute(self, region: dict) -> Image.Image:
+        with mss.mss() as sct:
+            raw = sct.grab(region)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
     async def _log_match(self, map_name: str, result: str):
         if time.time() - self._last_logged < COOLDOWN_SEC:
             return
@@ -221,13 +254,17 @@ class ScreenReader:
         self._result_hits = 0
 
     async def tick(self):
-        # Loading screen: top 40% of screen has the map name
-        loading_img = self._capture_region(0.0, 0.40)
-        loading_text = _ocr(loading_img)
-
-        # Result screen: top 30% has VICTORY / DEFEAT
-        result_img = self._capture_region(0.10, 0.40)
-        result_text = _ocr(result_img)
+        custom_region = load_scan_region()
+        if custom_region:
+            # User-calibrated box covers both the map name and the result
+            # banner, so one capture/OCR pass serves both lookups.
+            hud_text = _ocr(self._capture_absolute(custom_region))
+            loading_text = result_text = hud_text
+        else:
+            # Loading screen: top 40% of screen has the map name
+            loading_text = _ocr(self._capture_region(0.0, 0.40))
+            # Result screen: top 30% has VICTORY / DEFEAT
+            result_text = _ocr(self._capture_region(0.10, 0.40))
 
         # Skip if we're on play-of-the-game (false positive for result)
         full_text = loading_text + " " + result_text
@@ -314,7 +351,11 @@ def parse_history_rows(img: Image.Image) -> list[dict]:
     """
     rows = []
     pad = 6
-    x0, x1 = int(img.width * 0.22), int(img.width * 0.36)
+    # 0.25 skips past the small mode icon, which otherwise confuses OCR on
+    # the map name right next to it; 0.40 is wide enough for the longest map
+    # names ("Watchpoint: Gibraltar") without reaching into the map artwork
+    # thumbnail, whose noise after thresholding derails page segmentation.
+    x0, x1 = int(img.width * 0.25), int(img.width * 0.40)
     for y0, y1, result in _find_badge_bands(img):
         row_crop = img.crop((x0, max(0, y0 - pad), x1, min(img.height, y1 + pad)))
         text = _ocr(row_crop, config=_ROW_TESS_CONFIG)

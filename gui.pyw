@@ -3,6 +3,7 @@
 import asyncio
 import os
 import queue
+import re
 import sys
 import threading
 import tkinter as tk
@@ -13,33 +14,116 @@ PROJECT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_DIR))
 os.environ.setdefault("OW_DB_PATH", str(PROJECT_DIR / "data" / "ow_stats.db"))
 
-from database import init_db, get_players, save_game_log
+from database import init_db, get_players, save_game_log, get_recent_games, update_game_log
 import display as disp
 import screen_reader as sr
+import tracker
 from tracker import track_all_players
 
+# Rich can't detect a real terminal size behind the QueueWriter redirect below
+# and falls back to ~80 columns, which mangles wide tables (truncated hero
+# names, elided damage/healing numbers). This process is GUI-only - it never
+# prints to a real terminal - so a fixed wide console width is always safe.
+disp.console.width = 200
+tracker.console.width = 200
+
 DEFAULT_PLAYER = "CptEnfuego-1359"
+MAP_CHOICES = sorted({sr._normalize_map(m) for m in sr.KNOWN_MAPS})
+
+
+def select_region_gui(root):
+    """Full-screen drag-to-select overlay. Returns an absolute-pixel
+    {left, top, width, height} dict for the box the user drags out, or
+    None if they cancel (Esc) or draw nothing."""
+    overlay = tk.Toplevel(root)
+    overlay.attributes("-fullscreen", True)
+    overlay.attributes("-alpha", 0.35)
+    overlay.attributes("-topmost", True)
+    overlay.configure(bg="black")
+    overlay.config(cursor="cross")
+
+    canvas = tk.Canvas(overlay, bg="black", highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+    canvas.create_text(
+        canvas.winfo_screenwidth() // 2, 30,
+        text="Drag a box around the loading/result banner area  •  Esc to cancel",
+        fill="white", font=("Consolas", 12),
+    )
+
+    start = {}
+    rect_id = {"id": None}
+    result = {}
+
+    def on_press(e):
+        start["x"], start["y"] = e.x, e.y
+        rect_id["id"] = canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#f39c12", width=2)
+
+    def on_drag(e):
+        if rect_id["id"] is not None:
+            canvas.coords(rect_id["id"], start["x"], start["y"], e.x, e.y)
+
+    def on_release(e):
+        x0, y0 = start.get("x", e.x), start.get("y", e.y)
+        left, top = min(x0, e.x), min(y0, e.y)
+        width, height = abs(e.x - x0), abs(e.y - y0)
+        if width > 5 and height > 5:
+            result.update(left=left, top=top, width=width, height=height)
+        overlay.destroy()
+
+    def on_escape(_e):
+        overlay.destroy()
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    overlay.bind("<Escape>", on_escape)
+
+    overlay.grab_set()
+    overlay.wait_window()
+    return result or None
 
 STAT_OPTIONS = {
     "Overview": disp.show_overview,
     "Top Heroes": disp.show_heroes,
     "Rank History": disp.show_ranks,
     "Map Stats": disp.show_map_stats,
-    "Teammate Stats": disp.show_teammate_stats,
     "Recent Games": disp.show_recent_games,
 }
 
+# Blizzard's page only exposes lifetime cumulative stats for both modes - there's
+# no true per-season breakdown - so "Current Season" is computed as a delta against
+# an earlier snapshot (see display.show_heroes_season). Only "Top Heroes" uses this
+# dropdown (see _show_stat).
+MODE_CHOICES = ["Competitive (Current Season)", "Competitive (Lifetime)", "Quick Play (Career)"]
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 
 class QueueWriter:
+    """Redirect target for sys.stdout while a background task runs.
+
+    Rich's Console caches color-system detection from the process's real
+    stdout at import time, and that caching outlives redirecting stdout to
+    this object - so plain console.print() markup calls (tracker.py,
+    watcher.py, some display.py warnings) can still bake in literal ANSI
+    codes here even though this isn't a real terminal. Strip them so the
+    Tkinter log shows plain text instead of raw escape sequences.
+    """
+
     def __init__(self, q):
         self.q = q
 
     def write(self, text):
+        text = _ANSI_ESCAPE_RE.sub("", text)
         if text.strip():
             self.q.put(text)
 
     def flush(self):
         pass
+
+    def isatty(self):
+        return False
 
 
 async def _resolve(reader, battletag):
@@ -55,10 +139,28 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("OW Tracker")
-        root.geometry("1080x480")
+        root.geometry("1320x520")
         root.configure(bg="#1e1e1e")
 
-        frame = tk.Frame(root, padx=12, pady=12, bg="#1e1e1e")
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TNotebook", background="#1e1e1e", borderwidth=0)
+        style.configure(
+            "TNotebook.Tab", background="#2a2a2a", foreground="white",
+            padding=(16, 6), borderwidth=0,
+        )
+        style.map("TNotebook.Tab", background=[("selected", "#111111")])
+
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+        tracker_tab = tk.Frame(self.notebook, bg="#1e1e1e")
+        self.stats_tab = tk.Frame(self.notebook, bg="#1e1e1e")
+        self.notebook.add(tracker_tab, text="Tracker")
+        self.notebook.add(self.stats_tab, text="Stats")
+
+        frame = tk.Frame(tracker_tab, padx=12, pady=12, bg="#1e1e1e")
         frame.pack(fill="both", expand=True)
 
         tk.Label(frame, text="Player (BattleTag):", bg="#1e1e1e", fg="white").grid(row=0, column=0, sticky="w")
@@ -77,42 +179,53 @@ class App:
         )
         self.history_btn.grid(row=0, column=3, padx=(6, 0))
 
-        self.stats_btn = tk.Button(
-            frame, text="View Stats", width=14, command=self.open_stats_dialog,
-            bg="#2980b9", fg="white", activebackground="#3498db",
-        )
-        self.stats_btn.grid(row=0, column=4, padx=(6, 0))
-
         self.snapshot_btn = tk.Button(
             frame, text="Retake Snapshot", width=16, command=self.retake_snapshot,
             bg="#27ae60", fg="white", activebackground="#2ecc71",
         )
-        self.snapshot_btn.grid(row=0, column=5, padx=(6, 0))
+        self.snapshot_btn.grid(row=0, column=4, padx=(6, 0))
+
+        self.region_btn = tk.Button(
+            frame, text="Set Scan Box", width=14, command=self.set_scan_region,
+            bg="#16a085", fg="white", activebackground="#1abc9c",
+        )
+        self.region_btn.grid(row=0, column=5, padx=(6, 0))
+
+        self.edit_btn = tk.Button(
+            frame, text="Edit Games", width=14, command=self.edit_games_dialog,
+            bg="#d35400", fg="white", activebackground="#e67e22",
+        )
+        self.edit_btn.grid(row=0, column=6, padx=(6, 0))
 
         self.status_var = tk.StringVar(value="Idle")
         tk.Label(frame, textvariable=self.status_var, bg="#1e1e1e", fg="#aaaaaa").grid(
-            row=1, column=0, columnspan=6, sticky="w", pady=(8, 0)
+            row=1, column=0, columnspan=7, sticky="w", pady=(8, 0)
         )
 
         self.log = scrolledtext.ScrolledText(
             frame, height=22, state="disabled", bg="#111111", fg="#33dd33",
             font=("Consolas", 9), wrap="none",
         )
-        self.log.grid(row=2, column=0, columnspan=6, sticky="nsew", pady=(10, 0))
+        self.log.grid(row=2, column=0, columnspan=7, sticky="nsew", pady=(10, 0))
         h_scroll = tk.Scrollbar(frame, orient="horizontal", command=self.log.xview)
-        h_scroll.grid(row=3, column=0, columnspan=6, sticky="ew")
+        h_scroll.grid(row=3, column=0, columnspan=7, sticky="ew")
         self.log.configure(xscrollcommand=h_scroll.set)
         frame.rowconfigure(2, weight=1)
         frame.columnconfigure(1, weight=1)
 
+        self._build_stats_tab(self.stats_tab)
+
         self.q = queue.Queue()
+        self.stats_q = queue.Queue()
         self.scanning = False
         self.stop_event = None
         self.thread = None
         self._orig_stdout = sys.stdout
         self._stdout_lock = threading.Lock()
+        self._stats_players_loaded = False
 
         self.root.after(150, self._drain_queue)
+        self.root.after(150, self._drain_stats_queue)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _log(self, text):
@@ -128,6 +241,103 @@ class App:
         except queue.Empty:
             pass
         self.root.after(150, self._drain_queue)
+
+    def _build_stats_tab(self, tab):
+        frame = tk.Frame(tab, padx=12, pady=12, bg="#1e1e1e")
+        frame.pack(fill="both", expand=True)
+
+        tk.Label(frame, text="Player:", bg="#1e1e1e", fg="white").grid(row=0, column=0, sticky="w")
+        self.stats_player_var = tk.StringVar()
+        self.stats_player_combo = ttk.Combobox(
+            frame, textvariable=self.stats_player_var, state="readonly", width=26,
+        )
+        self.stats_player_combo.grid(row=0, column=1, sticky="w", padx=(6, 0))
+
+        tk.Label(frame, text="Stat:", bg="#1e1e1e", fg="white").grid(row=0, column=2, sticky="w", padx=(12, 0))
+        self.stats_stat_var = tk.StringVar(value=list(STAT_OPTIONS.keys())[0])
+        ttk.Combobox(
+            frame, textvariable=self.stats_stat_var, values=list(STAT_OPTIONS.keys()),
+            state="readonly", width=20,
+        ).grid(row=0, column=3, sticky="w", padx=(6, 0))
+
+        tk.Label(frame, text="Mode:", bg="#1e1e1e", fg="white").grid(row=0, column=4, sticky="w", padx=(12, 0))
+        self.stats_mode_var = tk.StringVar(value=MODE_CHOICES[0])
+        ttk.Combobox(
+            frame, textvariable=self.stats_mode_var, values=MODE_CHOICES,
+            state="readonly", width=24,
+        ).grid(row=0, column=5, sticky="w", padx=(6, 0))
+
+        self.stats_show_btn = tk.Button(
+            frame, text="Show", width=12, command=self.show_stat_tab,
+            bg="#2980b9", fg="white", activebackground="#3498db",
+        )
+        self.stats_show_btn.grid(row=0, column=6, padx=(12, 0))
+
+        self.stats_output = scrolledtext.ScrolledText(
+            frame, height=24, state="disabled", bg="#111111", fg="#33dd33",
+            font=("Consolas", 9), wrap="none",
+        )
+        self.stats_output.grid(row=1, column=0, columnspan=7, sticky="nsew", pady=(10, 0))
+        h_scroll = tk.Scrollbar(frame, orient="horizontal", command=self.stats_output.xview)
+        h_scroll.grid(row=2, column=0, columnspan=7, sticky="ew")
+        self.stats_output.configure(xscrollcommand=h_scroll.set)
+        frame.rowconfigure(1, weight=1)
+        frame.columnconfigure(1, weight=1)
+
+    def _on_tab_changed(self, _event):
+        if self.notebook.select() == str(self.stats_tab):
+            self._refresh_stats_players()
+
+    def _refresh_stats_players(self):
+        try:
+            players = asyncio.run(get_players())
+        except Exception as e:
+            self.stats_q.put(f"[ERROR] Could not load players: {e}")
+            return
+        tags = [p["battletag"] for p in players]
+        current = self.stats_player_var.get()
+        self.stats_player_combo.configure(values=tags)
+        if current in tags:
+            self.stats_player_var.set(current)
+        elif tags:
+            self.stats_player_var.set(tags[0])
+        self._stats_players_loaded = True
+
+    def _log_stats(self, text):
+        self.stats_output.configure(state="normal")
+        self.stats_output.insert("end", text.rstrip("\n") + "\n")
+        self.stats_output.see("end")
+        self.stats_output.configure(state="disabled")
+
+    def _clear_stats_output(self):
+        self.stats_output.configure(state="normal")
+        self.stats_output.delete("1.0", "end")
+        self.stats_output.configure(state="disabled")
+
+    def _drain_stats_queue(self):
+        try:
+            while True:
+                self._log_stats(self.stats_q.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(150, self._drain_stats_queue)
+
+    def show_stat_tab(self):
+        battletag = self.stats_player_var.get().strip()
+        if not battletag:
+            messagebox.showwarning("OW Tracker", "No player selected. Use the CLI 'add' command first.")
+            return
+        stat_label = self.stats_stat_var.get()
+        mode_label = self.stats_mode_var.get()
+        if mode_label == "Competitive (Current Season)":
+            mode = "competitive_season"
+        elif mode_label == "Competitive (Lifetime)":
+            mode = "competitive"
+        else:
+            mode = "quickplay"
+        self._clear_stats_output()
+        self._log_stats(f">>> {stat_label} — {battletag}")
+        threading.Thread(target=self._run_stat, args=(battletag, stat_label, mode), daemon=True).start()
 
     def toggle_scan(self):
         self.stop_scan() if self.scanning else self.start_scan()
@@ -350,63 +560,136 @@ class App:
         self.snapshot_btn.configure(state="normal")
         self.status_var.set("Idle")
 
-    def open_stats_dialog(self):
-        try:
-            players = asyncio.run(get_players())
-        except Exception as e:
-            messagebox.showerror("OW Tracker", f"Could not load players: {e}")
-            return
-        if not players:
-            messagebox.showinfo("OW Tracker", "No players tracked yet. Use the CLI 'add' command first.")
-            return
+    def set_scan_region(self):
+        self.region_btn.configure(state="disabled")
+        self.status_var.set("Draw a box around the loading/result banner area...")
+        # Hide our own window first so it isn't part of what gets boxed.
+        self.root.withdraw()
+        self.root.after(200, self._do_set_scan_region)
 
+    def _do_set_scan_region(self):
+        region = select_region_gui(self.root)
+        self.root.deiconify()
+        self.region_btn.configure(state="normal")
+        if region:
+            sr.save_scan_region(region)
+            self._log(f"[scan-box] Saved: {region}")
+            self.status_var.set("Scan box saved.")
+        else:
+            self.status_var.set("Scan box unchanged (cancelled).")
+
+    def edit_games_dialog(self):
+        player = self.player_var.get().strip()
+        if not player:
+            messagebox.showwarning("OW Tracker", "Enter a BattleTag first.")
+            return
+        try:
+            rows = asyncio.run(self._load_recent_games(player))
+        except Exception as e:
+            messagebox.showerror("OW Tracker", f"Could not load games: {e}")
+            return
+        if not rows:
+            messagebox.showinfo("OW Tracker", "No game logs yet for this player.")
+            return
+        self._open_edit_games(player, rows)
+
+    async def _load_recent_games(self, player):
+        await init_db()
+        return await get_recent_games(player, limit=50)
+
+    def _open_edit_games(self, player, rows):
         dialog = tk.Toplevel(self.root)
-        dialog.title("View Stats")
+        dialog.title("Edit Game Results")
         dialog.configure(bg="#1e1e1e")
-        dialog.resizable(False, False)
+        dialog.resizable(False, True)
         dialog.transient(self.root)
         dialog.grab_set()
 
-        pad = {"padx": 10, "pady": 6}
-        tags = [p["battletag"] for p in players]
-        stat_names = list(STAT_OPTIONS.keys())
+        tk.Label(
+            dialog, text=f"Games for {player}, most recent first. Edit map/result, then Save.",
+            bg="#1e1e1e", fg="white",
+        ).pack(padx=10, pady=(10, 4), anchor="w")
 
-        tk.Label(dialog, text="Player:", bg="#1e1e1e", fg="white").grid(row=0, column=0, sticky="w", **pad)
-        player_var = tk.StringVar(value=tags[0])
-        ttk.Combobox(dialog, textvariable=player_var, values=tags, state="readonly", width=28).grid(
-            row=0, column=1, **pad
-        )
+        list_frame = tk.Frame(dialog, bg="#1e1e1e")
+        list_frame.pack(fill="both", expand=True, padx=10)
+        canvas = tk.Canvas(list_frame, bg="#111111", height=380, width=620, highlightthickness=0)
+        v_scroll = tk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        rows_frame = tk.Frame(canvas, bg="#111111")
+        rows_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+        canvas.configure(yscrollcommand=v_scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        v_scroll.pack(side="right", fill="y")
 
-        tk.Label(dialog, text="Stat:", bg="#1e1e1e", fg="white").grid(row=1, column=0, sticky="w", **pad)
-        stat_var = tk.StringVar(value=stat_names[0])
-        ttk.Combobox(dialog, textvariable=stat_var, values=stat_names, state="readonly", width=28).grid(
-            row=1, column=1, **pad
-        )
+        edits = []
+        for r in rows:
+            row_frame = tk.Frame(rows_frame, bg="#111111")
+            row_frame.pack(fill="x", pady=2)
+            tk.Label(
+                row_frame, text=r["timestamp"], bg="#111111", fg="#888888", width=20, anchor="w",
+            ).pack(side="left")
+            map_var = tk.StringVar(value=r["map"])
+            ttk.Combobox(row_frame, textvariable=map_var, values=MAP_CHOICES, width=24).pack(
+                side="left", padx=(4, 4)
+            )
+            result_var = tk.StringVar(value=r["result"])
+            ttk.Combobox(
+                row_frame, textvariable=result_var, values=["win", "loss", "draw"],
+                state="readonly", width=8,
+            ).pack(side="left")
+            edits.append((r["id"], r["map"], r["result"], map_var, result_var))
 
-        def on_show():
-            battletag = player_var.get()
-            stat_label = stat_var.get()
+        btn_row = tk.Frame(dialog, bg="#1e1e1e")
+        btn_row.pack(fill="x", padx=10, pady=10)
+
+        def on_save():
+            changed = [
+                (gid, map_var.get().strip(), result_var.get())
+                for gid, orig_map, orig_result, map_var, result_var in edits
+                if map_var.get().strip() != orig_map or result_var.get() != orig_result
+            ]
             dialog.destroy()
-            self._log(f">>> {stat_label} — {battletag}")
-            threading.Thread(target=self._run_stat, args=(battletag, stat_label), daemon=True).start()
+            if not changed:
+                return
+            self._log(f">>> Saving {len(changed)} edited game(s) for {player}")
+            threading.Thread(target=self._run_save_edits, args=(player, changed), daemon=True).start()
 
-        tk.Button(dialog, text="Show", command=on_show, bg="#2980b9", fg="white").grid(
-            row=2, column=0, columnspan=2, pady=(4, 10)
-        )
+        tk.Button(btn_row, text="Save Changes", command=on_save, bg="#2980b9", fg="white").pack(side="left")
+        tk.Button(btn_row, text="Cancel", command=dialog.destroy).pack(side="left", padx=(8, 0))
 
-    def _run_stat(self, battletag, stat_label):
+    def _run_save_edits(self, player, changed):
+        try:
+            count = asyncio.run(self._apply_edits(changed))
+        except Exception as e:
+            self.q.put(f"[ERROR] {e}")
+            return
+        self.q.put(f"[edit] Updated {count} game(s) for {player}.")
+
+    async def _apply_edits(self, changed):
+        await init_db()
+        for game_id, map_name, result in changed:
+            await update_game_log(game_id, map_name, result)
+        return len(changed)
+
+    def _run_stat(self, battletag, stat_label, mode):
         with self._stdout_lock:
-            sys.stdout = QueueWriter(self.q)
+            sys.stdout = QueueWriter(self.stats_q)
             try:
-                asyncio.run(self._show_stat(battletag, stat_label))
+                asyncio.run(self._show_stat(battletag, stat_label, mode))
             except Exception as e:
-                self.q.put(f"[ERROR] {e}")
+                self.stats_q.put(f"[ERROR] {e}")
             finally:
                 sys.stdout = self._orig_stdout
 
-    async def _show_stat(self, battletag, stat_label):
+    async def _show_stat(self, battletag, stat_label, mode):
         await init_db()
-        await STAT_OPTIONS[stat_label](battletag)
+        if stat_label == "Top Heroes":
+            if mode == "competitive_season":
+                await disp.show_heroes_season(battletag, mode="competitive")
+            else:
+                await disp.show_heroes(battletag, mode=mode)
+        else:
+            await STAT_OPTIONS[stat_label](battletag)
 
     def on_close(self):
         if self.scanning:
