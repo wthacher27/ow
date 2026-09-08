@@ -221,6 +221,13 @@ async def update_game_log(game_id: int, map_name: str, result: str) -> None:
         await db.commit()
 
 
+async def delete_game_log(game_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM game_teammates WHERE game_id = ?", (game_id,))
+        await db.execute("DELETE FROM game_logs WHERE id = ?", (game_id,))
+        await db.commit()
+
+
 async def get_map_stats(battletag: str, mode: str | None = None) -> list[dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row

@@ -90,7 +90,13 @@ def _extract_mode_section(html: str, mode: str) -> str | None:
         return None
     pc_html = html[pc_start: console_start if console_start != -1 else len(html)]
 
-    mode_marker = _MODE_CLASS[mode]
+    # The bare mode class (e.g. "competitive-view") also appears earlier on the
+    # page, on the "Top Heroes" summary widget - which for both modes sits
+    # before the real quickplay stats section. Matching that first occurrence
+    # sent the "Career Stats" search below into quickplay's section instead of
+    # the requested mode's, so competitive stats came back as quickplay's.
+    # The "stats <mode>-view" prefix only matches the real Career Stats section.
+    mode_marker = f"stats {_MODE_CLASS[mode]}"
     idx = pc_html.find(mode_marker)
     if idx == -1:
         return None
@@ -99,7 +105,7 @@ def _extract_mode_section(html: str, mode: str) -> str | None:
         return None
     select_end = pc_html.index("</select>", heading_idx)
 
-    other_marker = _MODE_CLASS["competitive" if mode == "quickplay" else "quickplay"]
+    other_marker = f"stats {_MODE_CLASS['competitive' if mode == 'quickplay' else 'quickplay']}"
     next_section = pc_html.find(other_marker, select_end)
     return pc_html[select_end: next_section if next_section != -1 else len(pc_html)]
 
@@ -110,7 +116,7 @@ def _hero_options(html: str, mode: str) -> dict[str, str]:
     pc_start = html.find("mouseKeyboard-view Profile-view")
     console_start = html.find("controller-view Profile-view")
     pc_html = html[pc_start: console_start if console_start != -1 else len(html)]
-    idx = pc_html.find(_MODE_CLASS[mode])
+    idx = pc_html.find(f"stats {_MODE_CLASS[mode]}")
     heading_idx = pc_html.find("Career Stats", idx)
     select_start = pc_html.rindex("<select", 0, heading_idx + len("Career Stats") + 200)
     select_end = pc_html.index("</select>", select_start)

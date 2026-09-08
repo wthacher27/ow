@@ -11,7 +11,7 @@ from api import search_players
 from watcher import watch_player, watch_all
 from display import (
     show_players, show_ranks, show_overview,
-    show_heroes, show_heroes_season, show_hero_trend, show_rank_trend,
+    show_heroes, show_hero_trend, show_rank_trend,
     show_map_stats, show_recent_games,
 )
 
@@ -116,13 +116,14 @@ def overview(player_id):
 @click.argument("player_id")
 @click.option("--mode", "-m", default="competitive", type=click.Choice(["competitive", "quickplay"]))
 @click.option("--limit", "-n", default=10, help="Number of heroes to show.")
-@click.option("--season", is_flag=True, help="Current-season deltas instead of lifetime totals (competitive only).")
-def heroes(player_id, mode, limit, season):
-    """Show top heroes for a player."""
-    if season:
-        run(show_heroes_season(player_id, mode, limit))
-    else:
-        run(show_heroes(player_id, mode, limit))
+def heroes(player_id, mode, limit):
+    """Show top heroes for a player.
+
+    Competitive stats are whatever Blizzard's career page shows - the current
+    competitive season only, no lifetime/all-time competitive breakdown is
+    available. Quickplay has no season concept and is career-cumulative.
+    """
+    run(show_heroes(player_id, mode, limit))
 
 
 @cli.command()
